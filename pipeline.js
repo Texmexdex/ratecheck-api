@@ -99,15 +99,21 @@ function scoreMatch(tokens, service, trade) {
 /**
  * Tier 2: Groq LLM lookup
  */
-async function groqLookup(query, catalog, params) {
+async function groqLookup(query, catalog, params, failures = []) {
   if (!groqConfigured()) return null;
 
   try {
     const analogous = await groqFind(query, catalog);
-    if (!analogous || analogous.length === 0) return null;
+    if (!analogous || analogous.length === 0) {
+      failures.push('Groq returned no analogous services (empty or unparseable response, see server log)');
+      return null;
+    }
 
     const estimate = await groqEstimate(query, analogous, params);
-    if (!estimate) return null;
+    if (!estimate) {
+      failures.push('Groq estimate response could not be parsed (see server log)');
+      return null;
+    }
 
     return {
       tier: 2,
@@ -135,7 +141,8 @@ async function groqLookup(query, catalog, params) {
       analogies: estimate.analogies || []
     };
   } catch (err) {
-    console.error('Groq lookup failed:', err.message);
+    console.error('Groq lookup failed:', err);
+    failures.push(`Groq lookup failed: ${err.message}`);
     return null;
   }
 }
@@ -143,15 +150,21 @@ async function groqLookup(query, catalog, params) {
 /**
  * Tier 3: OpenRouter LLM lookup (final fallback)
  */
-async function openrouterLookup(query, catalog, params) {
+async function openrouterLookup(query, catalog, params, failures = []) {
   if (!orConfigured()) return null;
 
   try {
     const analogous = await orFind(query, catalog);
-    if (!analogous || analogous.length === 0) return null;
+    if (!analogous || analogous.length === 0) {
+      failures.push('OpenRouter returned no analogous services (empty or unparseable response, see server log)');
+      return null;
+    }
 
     const estimate = await orEstimate(query, analogous, params);
-    if (!estimate) return null;
+    if (!estimate) {
+      failures.push('OpenRouter estimate response could not be parsed (see server log)');
+      return null;
+    }
 
     return {
       tier: 3,
@@ -179,7 +192,8 @@ async function openrouterLookup(query, catalog, params) {
       analogies: estimate.analogies || []
     };
   } catch (err) {
-    console.error('OpenRouter lookup failed:', err.message);
+    console.error('OpenRouter lookup failed:', err);
+    failures.push(`OpenRouter lookup failed: ${err.message}`);
     return null;
   }
 }
@@ -189,6 +203,12 @@ async function openrouterLookup(query, catalog, params) {
  */
 export async function search(query, { zip, catalog, groqKey, openrouterKey, costIndex = 100, location = 'National Average' } = {}) {
   const params = { zip, costIndex, location };
+  const failures = [];
+  // Every AI tier that was tried and failed is named in the result's warning, so a
+  // fallback answer is never presented as if the AI lookup had worked.
+  const fallbackNotice = (what) => failures.length
+    ? `FALLBACK: ${failures.map(f => f.slice(0, 300)).join('; ')}. Showing ${what} instead. Fix: check the API key(s) in Settings and the service status.`
+    : null;
 
   // Tier 1: Local keyword match
   const local = localMatch(query, catalog, params);
@@ -198,18 +218,24 @@ export async function search(query, { zip, catalog, groqKey, openrouterKey, cost
 
   // Tier 2: Groq
   if (groqKey || groqConfigured()) {
-    const groqResult = await groqLookup(query, catalog, params);
+    const groqResult = await groqLookup(query, catalog, params, failures);
     if (groqResult) return { ...groqResult, pipeline: groqResult.tier === 2 ? 'groq' : 'openrouter' };
   }
 
   // Tier 3: OpenRouter
   if (openrouterKey || orConfigured()) {
-    const orResult = await openrouterLookup(query, catalog, params);
-    if (orResult) return { ...orResult, pipeline: 'openrouter' };
+    const orResult = await openrouterLookup(query, catalog, params, failures);
+    if (orResult) {
+      const warning = fallbackNotice('the OpenRouter estimate');
+      return { ...orResult, pipeline: 'openrouter', ...(warning ? { warning } : {}) };
+    }
   }
 
   // Fallback: local match even if low confidence
-  if (local) return { ...local, pipeline: 'local-fallback' };
+  if (local) {
+    const warning = fallbackNotice('the closest catalog match (low confidence), not an AI estimate');
+    return { ...local, pipeline: 'local-fallback', ...(warning ? { warning } : {}) };
+  }
 
   // Total failure — return generic fallback
   return {
@@ -237,6 +263,6 @@ export async function search(query, { zip, catalog, groqKey, openrouterKey, cost
     dataSources: ['General market estimates'],
     analogies: [],
     pipeline: 'none',
-    warning: 'Low confidence — consider being more specific or consulting a local professional'
+    warning: fallbackNotice('a generic $100-$500 range, not an AI estimate') || 'Low confidence — consider being more specific or consulting a local professional'
   };
 }
